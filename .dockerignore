@@ -1,0 +1,15 @@
+.git
+bin
+build
+logs
+data
+keys
+devnet
+sentinel-state
+connector/build
+connector/bin
+liboqs/build
+*.pem
+*.key
+*.patch
+*.bak

@@ -1,0 +1,47 @@
+--- a/src/sentinel_server.c	2026-11-06 06:04:35.588450934 +0000
++++ b/src/sentinel_server.c	2026-11-06 06:04:35.636383682 +0000
+@@ -208,6 +208,26 @@
+     return true;
+ }
+ 
++/* Wait until every descriptor has an event or the deadline passes.
++ * A single poll() returns as soon as ONE descriptor is ready, which made the
++ * probe below read only the first node(s) to answer and mark the rest offline. */
++static void poll_until_all_ready(struct pollfd *fds, size_t n, int timeout_ms)
++{
++    int64_t deadline = monotonic_ms() + timeout_ms;
++    for (;;) {
++        int64_t remain = deadline - monotonic_ms();
++        if (remain <= 0) return;
++        int rc = poll(fds, (nfds_t)n, (int)remain);
++        if (rc < 0) {
++            if (errno == EINTR) continue;
++            return;
++        }
++        if ((size_t)rc >= n) return;
++        struct timespec nap = {0, 2 * 1000 * 1000}; /* 2 ms, avoid busy spin */
++        nanosleep(&nap, NULL);
++    }
++}
++
+ /* Query the node's local read-only metrics listener. The reported peer count
+    comes from authenticated net connections inside the node process. */
+ static void refresh_node_reachability(sc_sentinel_server_t *s)
+@@ -261,7 +281,7 @@
+     }
+ 
+     if (waiter_count) {
+-        (void)poll(waiters, waiter_count, 250);
++        poll_until_all_ready(waiters, waiter_count, 250);
+         for (size_t j = 0; j < waiter_count; j++) {
+             size_t i = waiter_nodes[j];
+             int err = 0;
+@@ -287,7 +307,7 @@
+         }
+     }
+     if (read_count) {
+-        (void)poll(waiters, read_count, 250);
++        poll_until_all_ready(waiters, read_count, 400);
+         for (size_t j = 0; j < read_count; j++) {
+             size_t i = read_nodes[j];
+             if (waiters[j].revents & (POLLIN | POLLHUP)) {

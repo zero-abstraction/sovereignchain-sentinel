@@ -1,0 +1,16 @@
+# build output
+bin/
+build/
+connector/bin/
+connector/build/
+liboqs/build/
+# runtime data and logs
+logs/
+data/
+connector/data/
+sentinel-state/
+devnet/
+# secrets - never commit
+keys/
+*.pem
+*.key

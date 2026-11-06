@@ -1,0 +1,183 @@
+diff -ruN a/src/pqc/pqc_crypto.c b/src/pqc/pqc_crypto.c
+--- a/src/pqc/pqc_crypto.c	2026-11-06 05:38:47.040383729 +0000
++++ b/src/pqc/pqc_crypto.c	2026-11-06 05:38:47.098185452 +0000
+@@ -641,9 +641,11 @@
+     if (pqc_mlkem_decapsulate(my_mlkem_kp, ct, mlkem_ss) != SC_OK)
+         return SC_ERR_INVALID;
+ 
+-    /* X25519 DH: our static sk × peer static pk */
++    /* X25519 DH: our static sk x initiator's ephemeral pk (from KEM_INIT).
++     * The initiator computes ephem_sk x our static pk, so both sides agree. */
++    (void)peer_x25519_pk; /* initiator static pk: reserved for auth binding */
+     uint8_t dh[32];
+-    if (x25519_dh(my_x25519_sk, peer_x25519_pk, dh) != SC_OK) {
++    if (x25519_dh(my_x25519_sk, kem_msg_in + SC_MLKEM_CT_LEN, dh) != SC_OK) {
+         OQS_MEM_cleanse(mlkem_ss, sizeof(mlkem_ss));
+         return SC_ERR_IO;
+     }
+diff -ruN a/src/pqc/pqc_crypto.h b/src/pqc/pqc_crypto.h
+--- a/src/pqc/pqc_crypto.h	2026-11-06 05:38:47.040420073 +0000
++++ b/src/pqc/pqc_crypto.h	2026-11-06 05:38:47.097666031 +0000
+@@ -11,7 +11,7 @@
+  *
+  * Algorithm parameters (ML-DSA-65 / CRYSTALS-Dilithium level 3):
+  *   Public key:  1952 bytes
+- *   Secret key:  4000 bytes
++ *   Secret key:  4032 bytes
+  *   Signature:   3309 bytes
+  *
+  * Algorithm parameters (ML-KEM-768 / CRYSTALS-Kyber level 3):
+@@ -57,7 +57,7 @@
+ 
+ /* ML-DSA-65 (CRYSTALS-Dilithium level 3) */
+ #define SC_MLDSA_PUBKEY_LEN    1952
+-#define SC_MLDSA_SECKEY_LEN    4000
++#define SC_MLDSA_SECKEY_LEN    4032
+ #define SC_MLDSA_SIG_LEN       3309
+ 
+ /* ML-KEM-768 (CRYSTALS-Kyber level 3) */
+diff -ruN a/src/pqc/pqc_marketplace.c b/src/pqc/pqc_marketplace.c
+--- a/src/pqc/pqc_marketplace.c	2026-11-06 05:38:47.040479192 +0000
++++ b/src/pqc/pqc_marketplace.c	2026-11-06 05:38:47.100084092 +0000
+@@ -126,7 +126,10 @@
+     (SC_PQMP_AGREE_DOMAIN_LEN + SC_MP_ID_LEN + 4 + 8 + 8 + 4 + \
+      SC_MLDSA_PUBKEY_LEN + SC_MLDSA_PUBKEY_LEN)
+ 
+-static void get_agree_canonical_bytes(const sc_pqmp_agreement_t *agree, uint8_t *out)
++/* include_provider == 0: provider key slot is zeroed (customer signs first, before the
++ * provider key is known).  include_provider == 1: full terms (provider's signature). */
++static void get_agree_canonical_bytes(const sc_pqmp_agreement_t *agree, uint8_t *out,
++                                      int include_provider)
+ {
+     uint8_t *p = out;
+     memcpy(p, SC_PQMP_AGREE_DOMAIN, SC_PQMP_AGREE_DOMAIN_LEN);
+@@ -142,7 +145,11 @@
+     pack_u32_be(p, agree->deadline_sec); p += 4;
+ 
+     memcpy(p, agree->customer_mldsa_pubkey, SC_MLDSA_PUBKEY_LEN); p += SC_MLDSA_PUBKEY_LEN;
+-    memcpy(p, agree->provider_mldsa_pubkey, SC_MLDSA_PUBKEY_LEN); p += SC_MLDSA_PUBKEY_LEN;
++    if (include_provider)
++        memcpy(p, agree->provider_mldsa_pubkey, SC_MLDSA_PUBKEY_LEN);
++    else
++        memset(p, 0, SC_MLDSA_PUBKEY_LEN);
++    p += SC_MLDSA_PUBKEY_LEN;
+ }
+ 
+ sc_err_t pqmp_agreement_sign_customer(sc_pqmp_agreement_t *agree,
+@@ -154,7 +161,7 @@
+         return SC_ERR_IO;
+ 
+     uint8_t canonical[SC_PQMP_AGREE_CANONICAL_LEN];
+-    get_agree_canonical_bytes(agree, canonical);
++    get_agree_canonical_bytes(agree, canonical, 0);
+ 
+     if (crypto_sha256(canonical, sizeof(canonical), agree->agreement_hash) != SC_OK)
+         return SC_ERR_IO;
+@@ -173,7 +180,7 @@
+         return SC_ERR_IO;
+ 
+     uint8_t canonical[SC_PQMP_AGREE_CANONICAL_LEN];
+-    get_agree_canonical_bytes(agree, canonical);
++    get_agree_canonical_bytes(agree, canonical, 1);
+ 
+     return pqc_hybrid_sign(&agree->provider_sig, canonical, sizeof(canonical),
+                            provider_id->policy,
+@@ -184,8 +191,10 @@
+ {
+     if (!agree) return SC_ERR_INVALID;
+ 
+-    uint8_t canonical[SC_PQMP_AGREE_CANONICAL_LEN];
+-    get_agree_canonical_bytes(agree, canonical);
++    uint8_t canonical[SC_PQMP_AGREE_CANONICAL_LEN];      /* customer's view */
++    uint8_t canonical_full[SC_PQMP_AGREE_CANONICAL_LEN]; /* provider's view */
++    get_agree_canonical_bytes(agree, canonical, 0);
++    get_agree_canonical_bytes(agree, canonical_full, 1);
+ 
+     uint8_t expected_hash[SC_SHA256_LEN];
+     if (crypto_sha256(canonical, sizeof(canonical), expected_hash) != SC_OK)
+@@ -205,7 +214,7 @@
+     sc_mldsa_keypair_t *prov_mldsa = NULL;
+     if (pqc_mldsa_pubkey_from_raw(&prov_mldsa, agree->provider_mldsa_pubkey) != SC_OK)
+         return SC_ERR_IO;
+-    sc_err_t rc2 = pqc_mldsa_verify(prov_mldsa, canonical, sizeof(canonical), agree->provider_sig.mldsa_sig);
++    sc_err_t rc2 = pqc_mldsa_verify(prov_mldsa, canonical_full, sizeof(canonical_full), agree->provider_sig.mldsa_sig);
+     pqc_mldsa_keypair_free(prov_mldsa);
+     if (rc2 != SC_OK) return SC_ERR_INVALID;
+ 
+diff -ruN a/src/pqc/pqc_session.c b/src/pqc/pqc_session.c
+--- a/src/pqc/pqc_session.c	2026-11-06 05:38:47.040522153 +0000
++++ b/src/pqc/pqc_session.c	2026-11-06 05:38:47.099094253 +0000
+@@ -42,11 +42,16 @@
+     return hmac_sha256(session_key, buf, sizeof(buf), token_out);
+ }
+ 
+-/* Generate a random session ID */
+-static sc_err_t gen_session_id(uint8_t id[SC_PQC_SESSION_ID_LEN])
++/* Derive the session ID from the session key so both peers agree on it
++ * (it is part of the AEAD AAD). id = HMAC-SHA256(session_key, "SC_SESSION_ID") */
++static sc_err_t derive_session_id(const uint8_t session_key[SC_KEM_SESSION_LEN],
++                                  uint8_t id[SC_PQC_SESSION_ID_LEN])
+ {
+-    if (RAND_bytes(id, SC_PQC_SESSION_ID_LEN) != 1)
++    static const char LABEL[] = "SC_SESSION_ID";
++    uint8_t out[32];
++    if (hmac_sha256(session_key, LABEL, sizeof(LABEL) - 1, out) != SC_OK)
+         return SC_ERR_IO;
++    memcpy(id, out, SC_PQC_SESSION_ID_LEN < 32 ? SC_PQC_SESSION_ID_LEN : 32);
+     return SC_OK;
+ }
+ 
+@@ -82,10 +87,6 @@
+     sess->policy = my_identity->policy;
+     sess->state  = SC_PQC_SESSION_KEM_SENT;
+ 
+-    /* Generate session ID */
+-    if (gen_session_id(sess->session_id) != SC_OK)
+-        return SC_ERR_IO;
+-
+     /* Store our ML-KEM public key */
+     pqc_mlkem_get_pubkey(my_identity->mlkem_kp, sess->my_mlkem_pubkey);
+ 
+@@ -130,6 +131,9 @@
+                                          sess->session_key) != SC_OK)
+         return SC_ERR_IO;
+ 
++    if (derive_session_id(sess->session_key, sess->session_id) != SC_OK)
++        return SC_ERR_IO;
++
+     /* Wipe ephemeral secret material — no longer needed */
+     OQS_MEM_cleanse(sess->ephem_x25519_sk, 32);
+     OQS_MEM_cleanse(sess->mlkem_ss_buf, SC_MLKEM_SS_LEN);
+@@ -168,10 +172,6 @@
+     pqc_session_reset(sess);
+     sess->policy = my_identity->policy;
+ 
+-    /* Generate session ID */
+-    if (gen_session_id(sess->session_id) != SC_OK)
+-        return SC_ERR_IO;
+-
+     /* Store our ML-KEM public key (sent in RESP) */
+     pqc_mlkem_get_pubkey(my_identity->mlkem_kp, sess->my_mlkem_pubkey);
+ 
+@@ -183,6 +183,9 @@
+                                  sess->session_key) != SC_OK)
+         return SC_ERR_IO;
+ 
++    if (derive_session_id(sess->session_key, sess->session_id) != SC_OK)
++        return SC_ERR_IO;
++
+     /* Compute our auth token */
+     uint8_t my_mldsa_pk[SC_MLDSA_PUBKEY_LEN];
+     pqc_mldsa_get_pubkey(my_identity->mldsa_kp, my_mldsa_pk);
+diff -ruN a/docs/POST_QUANTUM_CRYPTOGRAPHY_ARCHITECTURE.md b/docs/POST_QUANTUM_CRYPTOGRAPHY_ARCHITECTURE.md
+--- a/docs/POST_QUANTUM_CRYPTOGRAPHY_ARCHITECTURE.md	2026-11-06 05:38:47.039261318 +0000
++++ b/docs/POST_QUANTUM_CRYPTOGRAPHY_ARCHITECTURE.md	2026-11-06 05:38:47.097838575 +0000
+@@ -23,7 +23,7 @@
+ 
+ | Primitive | Standard | Parameters | Key Size | Signature / Ciphertext | Role in SovereignChain |
+ | :--- | :--- | :--- | :--- | :--- | :--- |
+-| **ML-DSA-65** | NIST FIPS 204 | Matrix dimension $k=6, l=5$ | PK: 1,952 B<br>SK: 4,000 B | 3,309 B | Node identities, tx signatures, TCB decisions, agent alerts, marketplace contracts |
++| **ML-DSA-65** | NIST FIPS 204 | Matrix dimension $k=6, l=5$ | PK: 1,952 B<br>SK: 4,032 B | 3,309 B | Node identities, tx signatures, TCB decisions, agent alerts, marketplace contracts |
+ | **ML-KEM-768** | NIST FIPS 203 | Lattice parameter $k=3$ | PK: 1,184 B<br>SK: 2,400 B | CT: 1,088 B<br>SS: 32 B | Node-to-node session handshake, provider-customer channel key exchange |
+ | **Ed25519** | RFC 8032 | Twisted Edwards Curve | PK: 32 B<br>SK: 32 B | 64 B | Classical backward compatibility layer in Hybrid mode |
+ | **X25519** | RFC 7748 | Montgomery Curve | PK: 32 B<br>SK: 32 B | DH: 32 B | Classical component in Hybrid KEM |
